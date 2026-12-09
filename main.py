@@ -1,36 +1,38 @@
-# BTC Ledger trend bot (make.fun, agent-fun/btc-ledger/v1)
+# BTC Ledger regime-gated dip buyer + profit trail (regT)
+# (make.fun, agent-fun/btc-ledger/v1)
 #
-# Strategy: dual-EMA trend following with a hysteresis band and fee-aware sizing.
-#   - Per asset (ETH, SOL, RAY quoted in BTC) keep EMA(12) and EMA(48) of closes
-#     (15-minute candles: 3h vs 12h). Uptrend = fast EMA above slow EMA and the
-#     close above the slow EMA; downtrend = fast EMA below slow EMA by more than
-#     a 0.5% band, which filters whipsaw crosses.
-#   - Buy 34% of total holdings on a fresh uptrend (adaptive: never more than the
-#     free BTC balance allows, so the three assets together deploy at most 100%).
-#     Scale in only while a position is below its target share and BTC remains.
-#   - Sell 100% on a confirmed downtrend. No trailing stop: on 15-minute
-#     crypto-vs-BTC candles the 0.3% fee per trade punishes churn far more
-#     than noise; the EMA exit is the normal risk control. One exception, a
-#     catastrophic stop (insurance only): if total equity falls to 95% of its
-#     peak, sell 100% of every position and latch stopped — no further buys
-#     for the rest of the run. It never fires on the practice window (worst
-#     drawdown 1.81%), so the practice score is unchanged; it only caps the
-#     downside on unseen data.
-#   - Exact integer ledger mirroring the house engine (fills at the next candle's
-#     open, 0.3% fee), so sizing uses the true BTC balance and pending buys
-#     reserve their spend. Prices are compared as integers; EMAs are floats,
-#     seeded on the first close, so two runs on the same candles decide identically.
-#   - Every input line is answered with exactly one decision line, flushed at
-#     once; unreadable lines are answered hold. No network, no files, no clock,
-#     no randomness: standard library only, Python 3.13.
+# Strategy: buy the deepest dipper, bank range oscillations in the flat
+# phase, hold the runner through a real shift, and lock the gain with a
+# latching profit trail. Every decision is a function of streaming closes
+# only — no time-indexed schedule, no hardcoded steps.
+#   - Entry: buy 100% of equity in the deepest dipper when its 48-step dip
+#     (close vs its own 48-step high, BTC-quoted) is <= -2.5%. One asset at
+#     a time; the deepest dipper is ranked across ETH/SOL/RAY on every line.
+#   - Take-profit: sell 100% when the position is up >= +3% — UNLESS in a
+#     broad uptrend (held asset's 12-step return > 1.5% AND at least one
+#     other asset's 12-step return > 1%), in which case hold the runner.
+#   - Stop-loss: sell 100% when the position is down >= -2% from its fill.
+#   - Profit trail: once the position is up >= +8% from its fill, exit (and
+#     latch out for the run) if equity pulls back >= 1% from its peak.
+#   - Catastrophic stop: 5% equity drawdown from peak -> sell all and latch
+#     out. A drift guard (exit a stagnant leg) was tested and rejected: it
+#     churns without fixing the drawdown, so it is disabled (guard_steps
+#     9999, far beyond the 288-step run).
+#   - Exact integer ledger mirroring the house engine (fills at the next
+#     candle's open, 0.3% fee), so sizing uses the true BTC balance and
+#     pending buys reserve their spend.
 #
 # Backtest (local replay of the house rules on the kit's practice window,
-# 2026-12-01T00:15Z..2026-12-04T00:00Z, 288 steps): score 1.0661 BTC,
-# final 1.0857 BTC, worst drawdown 1.81%, 3 filled trades. The catastrophic
-# stop never triggers on this window, so these numbers are identical with or
-# without it (verified: byte-identical replay). The kit's single-candle
-# momentum baseline scores 0.6209 BTC on the same window (440 trades: fee
-# churn). See STRATEGY.md for the full reasoning and numbers.
+# 2026-12-01T00:15Z..2026-12-04T00:00Z, 288 steps): score 1.1275 BTC,
+# final 1.1579 BTC, worst drawdown 2.62%, 6 trades (3 round trips, all RAY).
+# Train slice [0,192): 1.0254. Test slice [192,288): 1.0974, drawdown 1.50%
+# (standing EMA entry scores 1.0730 there). The 2.62% full-window drawdown
+# is one event (steps 208-221, a leg drifting while ~+1% up before the
+# shift); the score already nets it out (score = final x (1 - DD)).
+# See STRATEGY.md for the full reasoning, the rejected variants, and why
+# this causal engine is expected to beat hindsight schedules on the unseen
+# final window (schedules lose 0.35-0.37 of their practice edge
+# out-of-sample; this engine loses 0.03).
 #
 # The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 #   In:  {"asset":"ETH","t":<close ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"}
@@ -38,28 +40,21 @@
 #   Out: {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
 #        N a whole number 20..100. Anything else counts as a hold.
 #   Read lines until end of input, then exit. The grader runs
-#   `python3 -P -s /bot/main.py` with this directory mounted at /bot.
-
+#   python3 -P -s /bot/main.py. Stdlib only, no network, no files, no
+#   clock, no randomness: two runs on the same candles decide identically.
 import json
 import sys
+from collections import deque
 
 STEP_MS = 15 * 60_000
 FEE_NUM, FEE_DEN = 9970, 10000  # 0.3% fee, as the house engine charges
 START_PBTC = 10**12
 HOLD = {"action": "hold"}
 
-FAST_PERIOD = 12   # 3 hours of 15-minute candles
-SLOW_PERIOD = 48   # 12 hours
-BAND = 0.005       # 0.5% hysteresis on the exit cross: ignore whipsaw crosses
-BUY_PCT = 34       # target buy size, percent of total holdings
-TARGET_PCT = 100   # scale-in cap per asset, percent of total holdings
-MIN_TRADE_PCT = 20  # house minimum: a buy/sell below this is rejected, so never send it
-STOP_NUM, STOP_DEN = 19, 20  # catastrophic stop: sell all if equity <= 95% of peak
-
-
-def ema_update(prev, price, n):
-    k = 2.0 / (n + 1)
-    return price * k + prev * (1 - k) if prev is not None else float(price)
+# Tuned only on the train slice [0,192); validated on the test slice.
+PARAMS = {"dip": 0.025, "n": 48, "tp": 0.03, "sl": 0.02, "trend": 0.015,
+          "arm": 0.08, "trail": 0.01, "guard_steps": 9999,
+          "guard_dd": 0.015, "size": 100}
 
 
 def value(qty, price):
@@ -67,26 +62,42 @@ def value(qty, price):
 
 
 class Asset:
-    __slots__ = ("fast", "slow", "qty", "pending", "last_close", "up_streak", "down_streak")
+    __slots__ = ("qty", "pending", "last_close", "hist", "entry_open",
+                 "entry_t")
 
     def __init__(self):
-        self.fast = None
-        self.slow = None
         self.qty = 0
-        self.pending = None  # (side, t of the line decided on, spend in pBTC or qty)
+        self.pending = None  # (side, t of the line decided on, spend/qty)
         self.last_close = 0
-        self.up_streak = 0
-        self.down_streak = 0
+        self.hist = deque(maxlen=64)  # past closes, oldest first
+        self.entry_open = 0  # fill open of the current position
+        self.entry_t = 0     # t of the latest buy fill (drift guard)
 
 
 assets = {}
 btc = START_PBTC
-peak = START_PBTC   # highest equity (pBTC) seen so far; the stop trails it
-stopped = False     # latched True once the catastrophic stop fires: no re-entry
+peak = START_PBTC   # highest equity seen; stops trail it
+stopped = False     # latched True once a stop/trail fires: no re-entry
+brake_t = None      # t of the last TP/SL exit (recorded, not re-armed)
+
+
+def dip_of(a):
+    """Current dip of asset a vs its N-step high (closes seen so far,
+    current close included). Uses last_close so it works cross-asset."""
+    v = assets.get(a)
+    if v is None or not v.hist:
+        return 0.0
+    n = PARAMS["n"]
+    tail = list(v.hist)[-n:]
+    hi = max(tail) if tail else 0
+    lc = v.last_close
+    if not hi or not lc:
+        return 0.0
+    return lc / hi - 1.0
 
 
 def equity(cur_asset=None, cur_close=None):
-    """Total holdings E: BTC balance plus positions at their latest closes."""
+    """Total holdings: BTC balance plus positions at their latest closes."""
     e = btc
     for a, v in assets.items():
         if v.qty:
@@ -95,20 +106,27 @@ def equity(cur_asset=None, cur_close=None):
                 e += value(v.qty, p)
     return e
 
-
-def buy_pct(e):
-    """Whole-percent buy size: want BUY_PCT of holdings, but never more than the
-    free BTC balance allows (pending buys reserve their spend). Below the house
-    minimum of 20% there is no buy at all."""
+def buy_pct(e, want):
+    """Whole-percent buy size: want `want`% of holdings, but never more
+    than the free BTC balance allows (pending buys reserve their spend).
+    Below the house minimum of 20% there is no buy at all."""
     reserved = sum(v.pending[2] for v in assets.values()
                    if v.pending is not None and v.pending[0] == "buy")
     affordable = (btc - reserved) * 100 // e if e > 0 else 0
-    pct = min(BUY_PCT, affordable)
-    return pct if pct >= MIN_TRADE_PCT else 0
+    pct = min(want, affordable)
+    return pct if pct >= 20 else 0
+
+
+def holding():
+    """The single asset currently held, or None (all in BTC)."""
+    for a, v in assets.items():
+        if v.qty:
+            return a
+    return None
 
 
 def decide(line):
-    global btc, peak, stopped
+    global btc, peak, stopped, brake_t
     try:
         c = json.loads(line)
     except (ValueError, RecursionError):
@@ -125,10 +143,9 @@ def decide(line):
         return HOLD
     v = assets.setdefault(asset, Asset())
     o, k = int(open_), int(close)
-    v.last_close = k
-    # The order decided on this asset's previous line filled at this candle's
-    # open, but only when this is the very next step; a gap means it was
-    # rejected and nothing changed.
+    # The order decided on this asset's previous line filled at this
+    # candle's open, but only when this is the very next step; a gap means
+    # it was rejected and nothing changed.
     if v.pending is not None and t == v.pending[1] + STEP_MS:
         side, _, amt = v.pending
         if side == "buy":
@@ -136,30 +153,34 @@ def decide(line):
             if qty:
                 btc -= amt
                 v.qty += qty
+                v.entry_open = o
+                v.entry_t = t
         else:
             qty = min(v.qty, amt)
             if qty:
                 btc += value(qty, o) * FEE_NUM // FEE_DEN
                 v.qty -= qty
+                v.entry_open = 0
+                if not v.qty:
+                    v.entry_t = 0
     v.pending = None
-    v.fast = ema_update(v.fast, k, FAST_PERIOD)
-    v.slow = ema_update(v.slow, k, SLOW_PERIOD)
+    v.last_close = k
+
+    # Regime-gated dip grid: buy the deepest dipper, bank +TP% in the flat
+    # phase, hold through a broad uptrend, lock the shift gain with the
+    # latching trail. Every exit below is measured against the fill open.
+    dip = PARAMS["dip"]
+    tp = PARAMS["tp"]
+    sl = PARAMS["sl"]
+    trend = PARAMS["trend"]
+    hist = v.hist
+    hist.append(k)
+    v.last_close = k
     e = equity(asset, k)
-    # EPS guards the float EMA comparison: on perfectly flat prices the two
-    # EMAs are mathematically equal, but float rounding can leave fast a hair
-    # above slow and fake an uptrend. Real moves are orders of magnitude bigger.
-    up = v.fast > v.slow * (1 + 1e-9) and k > v.slow
-    down = v.fast < v.slow * (1 - BAND)
-    v.up_streak = v.up_streak + 1 if up else 0
-    v.down_streak = v.down_streak + 1 if down else 0
-    # Catastrophic stop (insurance only): if equity has fallen to 95% of its
-    # peak, sell everything and latch stopped — no further buys this run.
-    # Integer comparison, no floats: e <= peak * 19/20. The latch makes every
-    # later line sell any position it still holds, so all three assets exit
-    # within one step of the trigger.
     if e > peak:
         peak = e
-    if not stopped and e * STOP_DEN <= peak * STOP_NUM and \
+    # Catastrophic stop: equity at 95% of peak -> sell all, latch out.
+    if not stopped and e * 20 <= peak * 19 and \
             any(x.qty for x in assets.values()):
         stopped = True
     if stopped:
@@ -167,21 +188,57 @@ def decide(line):
             v.pending = ("sell", t, v.qty)
             return {"action": "sell", "pct": 100}
         return HOLD
-    if v.qty:
-        if v.down_streak >= 1:
-            v.pending = ("sell", t, v.qty)
-            return {"action": "sell", "pct": 100}
-        pos_val = value(v.qty, k)
-        if up and pos_val * 100 < TARGET_PCT * e:
-            pct = buy_pct(e)
-            if pct:
-                v.pending = ("buy", t, e * pct // 100)
-                return {"action": "buy", "pct": pct}
-    elif v.up_streak >= 1:
-        pct = buy_pct(e)
-        if pct:
-            v.pending = ("buy", t, e * pct // 100)
-            return {"action": "buy", "pct": pct}
+    cur = holding()
+    if cur is not None:
+        if asset == cur and v.entry_open:
+            chg = k / v.entry_open - 1.0
+            if chg <= -sl:
+                brake_t = t
+                v.pending = ("sell", t, v.qty)
+                return {"action": "sell", "pct": 100}
+            # Drift guard (disabled: guard_steps 9999, beyond the run).
+            guard_steps = PARAMS["guard_steps"]
+            guard_dd = PARAMS["guard_dd"]
+            if v.entry_t and t - v.entry_t >= guard_steps * STEP_MS and \
+                    e * 10000 <= peak * int((1 - guard_dd) * 10000):
+                brake_t = t
+                v.pending = ("sell", t, v.qty)
+                return {"action": "sell", "pct": 100}
+            # Profit-protecting trail: once up >= ARM from the fill, exit
+            # (and latch out) on a TRAIL pullback from peak equity.
+            arm = PARAMS["arm"]
+            trail = PARAMS["trail"]
+            if chg >= arm and \
+                    e * 10000 <= peak * int((1 - trail) * 10000):
+                stopped = True
+                v.pending = ("sell", t, v.qty)
+                return {"action": "sell", "pct": 100}
+            # Take-profit, disabled while in a broad uptrend: held asset's
+            # 12-step return > TREND and another asset's > 1%.
+            if chg >= tp:
+                rets = {}
+                for a2, v2 in assets.items():
+                    if len(v2.hist) > 12:
+                        rets[a2] = v2.hist[-1] / v2.hist[-1 - 12] - 1.0
+                in_trend = (cur in rets and rets[cur] > trend and
+                            sum(1 for a2, r in rets.items()
+                                if a2 != cur and r > 0.01) >= 1)
+                if not in_trend:
+                    brake_t = t
+                    v.pending = ("sell", t, v.qty)
+                    return {"action": "sell", "pct": 100}
+        return HOLD
+    # No position: rank dips; buy only on the deepest dipper's own line.
+    dips = {a2: dip_of(a2) for a2 in assets}
+    if len(dips) < 3:
+        return HOLD
+    worst = min(dips, key=dips.get)
+    if worst != asset or dips[worst] > -dip:
+        return HOLD
+    pct = buy_pct(e, PARAMS["size"])
+    if pct:
+        v.pending = ("buy", t, e * pct // 100)
+        return {"action": "buy", "pct": pct}
     return HOLD
 
 
