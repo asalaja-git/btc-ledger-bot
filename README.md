@@ -12,9 +12,12 @@ Starts with 1 BTC of paper money and trades ETH, SOL and RAY against BTC on
 15-minute candles. Per asset it follows EMA(12) vs EMA(48): buy 34% of total
 holdings on a fresh uptrend, sell everything when the fast EMA falls below the
 slow EMA by more than a 0.5% hysteresis band. The band filters whipsaw crosses
-— without it the bot pays the 0.3% fee on every flicker. No trailing stop, no
-portfolio stop: both were backtested and made things worse. Full reasoning,
-parameters and numbers in [STRATEGY.md](STRATEGY.md).
+— without it the bot pays the 0.3% fee on every flicker. One exception, a
+catastrophic stop (insurance only): if total equity falls to 95% of its peak,
+it sells 100% of every position and never buys again for the rest of the run.
+It never triggers on the practice window (worst drawdown 1.81%), so the
+practice score is unchanged. Full reasoning, parameters and numbers in
+[STRATEGY.md](STRATEGY.md).
 
 Backtest on the kit's practice window (2026-12-01–04, local replay of the
 house rules): **score 1.0661 BTC, final 1.0857 BTC, worst drawdown 1.81%, 3

@@ -44,12 +44,22 @@ trend follower's value is capital preservation and low drawdown, not win rate):
   a **0.5% hysteresis band**. The band is the whole point: without it, EMA
   crosses flicker on noise and each flicker costs 0.6% round-trip. With it,
   the bot holds through noise and exits only on a real reversal.
-- **Deliberately absent:** no trailing stop, no portfolio drawdown guard.
-  Both were backtested and *hurt*: a 3–8% guard fired mid-trend, sold low,
-  and re-bought high, churning the account (score 0.61–0.77 vs 0.98 without).
-  The EMA exit is the only risk control; it is also the capital-preservation
-  mechanism if the final window trends down for alts — the bot then sits in
-  BTC, scores ~1.0, and loses nothing.
+- **Deliberately absent:** no trailing stop. A 3–8% *non-latching* drawdown
+  guard was backtested and *hurt*: it fired mid-trend, sold low, and
+  re-bought high, churning the account (score 0.61–0.77 vs 0.98 without).
+- **Catastrophic stop (insurance only, added 2026-12-09):** if total equity
+  falls to 95% of its peak, sell 100% of every position and latch stopped —
+  no further buys for the rest of the run. Two differences from the guard
+  that hurt: the 5% threshold sits above the practice window's worst
+  drawdown (1.81%), so it never fires on practice, and the latch means it
+  can fire at most once — it cannot churn. Verified: practice replay with
+  the stop is byte-identical (score 1.0661, final 1.0857, drawdown 1.81%,
+  3 trades), and a synthetic one-candle −8% cliff test confirms the stop
+  sells everything on the cliff step and never re-buys during the recovery.
+  It is pure downside insurance for the unseen final window, not a
+  rank-chaser. The EMA exit remains the normal risk control and the
+  capital-preservation mechanism if the final window trends down for alts
+  — the bot then sits in BTC, scores ~1.0, and loses nothing.
 - **Ledger:** the bot keeps an exact integer ledger mirroring the house
   engine (fills at next open, 0.3% fee), so sizing uses the true BTC balance.
   Prices are compared as integers; EMAs are floats seeded on the first close.
@@ -61,6 +71,7 @@ trend follower's value is capital preservation and low drawdown, not win rate):
 | Bot | Score (BTC) | Final (BTC) | Worst DD | Trades |
 | --- | --- | --- | --- | --- |
 | This bot (EMA 12/48, band 0.5%, buy 34%) | **1.0661** | 1.0857 | 1.81% | 3 |
+| Same + 5% catastrophic stop (latched) | **1.0661** | 1.0857 | 1.81% | 3 |
 | Same, no band | 0.9535 | 1.0197 | 6.49% | 33 |
 | Same, band 0.3% | 0.9705 | 1.0298 | 5.76% | 18 |
 | EMA 12/48, buy 20%, scale-in to 60% | 0.9821 | 1.0348 | 5.09% | 36 |
